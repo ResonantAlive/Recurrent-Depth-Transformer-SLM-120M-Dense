@@ -1,0 +1,10 @@
+# 文件作用：列出训练脚本需要的 Python 依赖。torch 请优先按服务器 CUDA 版本安装官方匹配 wheel。
+torch>=2.8
+numpy
+psutil
+tqdm
+tokenizers
+sentencepiece
+ninja
+packaging
+transformer-engine>=2.14; platform_system == "Linux"
