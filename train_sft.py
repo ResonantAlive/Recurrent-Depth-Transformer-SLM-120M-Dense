@@ -8,9 +8,8 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import itertools
 import math
-import os
-import shutil
 import time
 from contextlib import nullcontext
 from dataclasses import fields
@@ -20,11 +19,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from rdt_slm.checkpoints import CheckpointWriter, load_weights, resume_checkpoint
 from rdt_slm.config import RDTConfig
 from rdt_slm.env_check import attention_sanity_check, print_environment_health
 from rdt_slm.model import (
     HAS_FLASH_ATTN2,
-    HAS_TRANSFORMER_ENGINE,
+    te_fp8_available,
     RDTLanguageModel,
     attention_backend_name,
     count_parameters,
@@ -34,12 +34,10 @@ from train import (
     build_adamw,
     build_weight_decay_param_groups,
     configure_cuda_defaults,
-    copy_tokenizer_to_checkpoint,
     enable_tf32,
     estimated_train_flops_per_token,
     safe_ppl,
     unwrap_model,
-    write_hf_config,
 )
 
 
@@ -98,34 +96,17 @@ def load_pretrained(path: str | Path) -> tuple[RDTConfig, dict]:
     return cfg, payload["model"]
 
 
-def latest_sft_checkpoint(out_dir: Path) -> Path | None:
-    latest_json = out_dir / "checkpoints" / "latest.json"
-    if latest_json.exists():
-        data = json.loads(latest_json.read_text(encoding="utf-8"))
-        path = out_dir / data["checkpoint"]
-        if path.exists():
-            return path
-    ckpt_dir = out_dir / "checkpoints"
-    if not ckpt_dir.exists():
-        return None
-    checkpoints = sorted(p for p in ckpt_dir.iterdir() if p.name.startswith("step_"))
-    return checkpoints[-1] if checkpoints else None
-
-
 def load_sft_checkpoint(
-    model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler,
     path: Path,
     device: torch.device,
 ) -> tuple[int, int]:
-    state = torch.load(path / "pytorch_model.bin", map_location="cpu", weights_only=False)
-    result = model.load_state_dict(state, strict=False)
-    if result.missing_keys or result.unexpected_keys:
-        print(f"警告：SFT resume missing={len(result.missing_keys)} unexpected={len(result.unexpected_keys)}", flush=True)
     trainer_state = torch.load(path / "trainer_state.pt", map_location="cpu", weights_only=False)
+    if "samples_seen" not in trainer_state:
+        raise ValueError("SFT resume requires an SFT checkpoint")
     optimizer.load_state_dict(trainer_state["optimizer"])
-    if "scaler" in trainer_state:
+    if trainer_state.get("scaler"):
         scaler.load_state_dict(trainer_state["scaler"])
     if "rng_cpu" in trainer_state:
         torch.random.set_rng_state(trainer_state["rng_cpu"])
@@ -142,70 +123,25 @@ def cosine_lr(step: int, total_steps: int, lr: float, warmup_steps: int, min_lr_
     return lr * (min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
 
-def cycle_loader(loader: DataLoader):
-    while True:
-        for batch in loader:
-            yield batch
+class EpochSampler:
+    """Infinite shuffled epochs. Cursor counts consumed samples, excluding loader lookahead."""
 
+    def __init__(self, size, seed, offset):
+        self.size, self.seed, self.offset = size, seed, offset
 
-def save_sft_checkpoint(
-    out_dir: Path,
-    model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    scaler: torch.amp.GradScaler,
-    step: int,
-    cfg: RDTConfig,
-    tokenizer_path: str | None,
-    keep_last: int,
-    samples_seen: int,
-    reason: str,
-) -> Path:
-    raw_model = unwrap_model(model)
-    ckpt_dir = out_dir / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    write_hf_config(out_dir / "config.json", cfg)
-    name = f"step_{step:07d}"
-    final_dir = ckpt_dir / name
-    tmp_dir = ckpt_dir / f".{name}.tmp"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True)
-    write_hf_config(tmp_dir / "config.json", cfg)
-    (tmp_dir / "generation_config.json").write_text(
-        json.dumps({"max_length": cfg.max_seq_len, "do_sample": True, "temperature": 0.7, "top_k": 40}, indent=2),
-        encoding="utf-8",
-    )
-    torch.save(raw_model.state_dict(), tmp_dir / "pytorch_model.bin")
-    torch.save(
-        {
-            "optimizer": optimizer.state_dict(),
-            "scaler": scaler.state_dict(),
-            "step": int(step),
-            "samples_seen": int(samples_seen),
-            "reason": reason,
-            "rng_cpu": torch.random.get_rng_state(),
-            "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
-        },
-        tmp_dir / "trainer_state.pt",
-    )
-    copy_tokenizer_to_checkpoint(tokenizer_path, tmp_dir)
-    if final_dir.exists():
-        shutil.rmtree(final_dir)
-    os.replace(tmp_dir, final_dir)
-    latest = {"checkpoint": f"checkpoints/{name}", "step": int(step), "samples_seen": int(samples_seen)}
-    latest_tmp = ckpt_dir / "latest.json.tmp"
-    latest_tmp.write_text(json.dumps(latest, indent=2), encoding="utf-8")
-    os.replace(latest_tmp, ckpt_dir / "latest.json")
-    old = sorted(p for p in ckpt_dir.iterdir() if p.name.startswith("step_"))[:-keep_last]
-    for path in old:
-        shutil.rmtree(path)
-    return final_dir
+    def __iter__(self):
+        epoch, start = divmod(self.offset, self.size)
+        while True:
+            rng = torch.Generator().manual_seed(self.seed + epoch)
+            yield from torch.randperm(self.size, generator=rng).tolist()[start:]
+            epoch += 1
+            start = 0
 
 
 @torch.no_grad()
 def validate(
     model: torch.nn.Module,
-    loader_iter,
+    loader,
     *,
     device: torch.device,
     amp_dtype: torch.dtype,
@@ -216,9 +152,11 @@ def validate(
 ) -> float:
     was_training = model.training
     model.eval()
-    total = 0.0
-    for _ in range(max(1, val_steps)):
-        batch = next(loader_iter)
+    total = torch.zeros((), device=device)
+    count = 0
+    for batch in itertools.islice(loader, val_steps):
+        valid = int((batch["labels"] != IGNORE_INDEX).sum())
+        count += valid
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         labels = batch["labels"].to(device, non_blocking=True)
         autocast_ctx = (
@@ -234,10 +172,11 @@ def validate(
                 return_logits=False,
                 logit_chunk_size=logit_chunk_size,
             )
-        total += float(out["main_loss"].detach().float().item())
-    if was_training:
-        model.train()
-    return total / max(1, val_steps)
+        total += out["main_loss"].float() * valid
+    model.train(was_training)
+    if not count:
+        raise ValueError("验证集没有有效标签")
+    return total.item() / count
 
 
 def main() -> None:
@@ -246,7 +185,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", default="runs/dense_rdt_120m/checkpoints/latest.json")
     parser.add_argument("--resume", default=None)
     parser.add_argument("--resume_latest", action="store_true")
-    parser.add_argument("--tokenizer", default="tokenizer.json")
+    parser.add_argument("--tokenizer", default=None)
     parser.add_argument("--out_dir", default="runs/dense_rdt_120m_sft")
     parser.add_argument("--seq_len", type=int, default=2048)
     parser.add_argument("--rdt_depth", type=int, default=4)
@@ -277,59 +216,56 @@ def main() -> None:
     parser.add_argument("--compile_cudagraphs", dest="compile_cudagraphs", action="store_true", default=False)
     parser.add_argument("--disable_compile_cudagraphs", dest="compile_cudagraphs", action="store_false")
     parser.add_argument("--peak_tflops", type=float, default=419.0)
+    parser.add_argument("--sync_checkpoint", action="store_true")
+    parser.add_argument("--gradient_checkpointing", action="store_true")
+    parser.add_argument("--cpu_smoke", action="store_true", help="小模型 CPU 回归测试，需指定 total_steps 和 out_dir")
     args = parser.parse_args()
+    if min(args.micro_batch_size, args.grad_accum_steps, args.log_every, args.val_every,
+           args.val_steps, args.keep_last, args.epochs) <= 0 or args.grad_clip < 0 or args.num_workers < 0 or args.total_steps < 0:
+        parser.error("SFT batch/累积步数/日志周期/验证步数/保存数量/epochs 必须为正，grad_clip 和 num_workers 不能为负")
+    if args.cpu_smoke:
+        if args.total_steps <= 0 or args.out_dir == "runs/dense_rdt_120m_sft":
+            parser.error("CPU smoke 请显式指定 --total_steps 和独立的 --out_dir")
+        args.dtype, args.use_fp8_linears, args.compile = "fp32", False, False
+        args.peak_tflops = 0
 
     torch.manual_seed(args.seed)
     enable_tf32()
     configure_cuda_defaults()
     torch.set_num_threads(max(1, args.num_workers))
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type != "cuda":
+    device = torch.device("cuda" if not args.cpu_smoke and torch.cuda.is_available() else "cpu")
+    if device.type != "cuda" and not args.cpu_smoke:
         raise RuntimeError("SFT 训练需要 CUDA")
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     if args.dtype == "bf16" and not torch.cuda.is_bf16_supported():
         raise RuntimeError("当前 GPU 不支持 BF16，请改用 --dtype fp16")
-    if args.use_fp8_linears and not HAS_TRANSFORMER_ENGINE:
-        print("警告：未检测到 Transformer Engine，已关闭 FP8 Linear", flush=True)
+    if args.use_fp8_linears and not te_fp8_available():
+        print("警告：当前环境不支持 Transformer Engine FP8，已关闭 FP8 Linear", flush=True)
         args.use_fp8_linears = False
 
     train_set = SFTNumpyDataset(args.sft_data_dir, "train")
     val_set = SFTNumpyDataset(args.sft_data_dir, "val")
     if args.seq_len != train_set.seq_len:
         raise ValueError(f"--seq_len={args.seq_len} 与 SFT 数据 seq_len={train_set.seq_len} 不一致")
-    train_loader = DataLoader(
-        train_set,
-        batch_size=args.micro_batch_size,
-        shuffle=True,
-        drop_last=True,
-        num_workers=args.num_workers,
-        pin_memory=True,
-        persistent_workers=args.num_workers > 0,
-        prefetch_factor=4 if args.num_workers > 0 else None,
-    )
-    val_loader = DataLoader(
-        val_set,
-        batch_size=args.micro_batch_size,
-        shuffle=True,
-        drop_last=True,
-        num_workers=max(1, min(args.num_workers, 4)),
-        pin_memory=True,
-        persistent_workers=True,
-        prefetch_factor=4,
-    )
-    steps_per_epoch = max(1, len(train_loader) // max(1, args.grad_accum_steps))
-    total_steps = args.total_steps if args.total_steps > 0 else max(1, int(math.ceil(steps_per_epoch * args.epochs)))
-
-    cfg, state = load_pretrained(args.checkpoint)
+    if not len(train_set) or not len(val_set) or val_set.seq_len != args.seq_len:
+        raise ValueError("训练集和验证集不能为空且序列长度必须一致")
+    steps_per_epoch = len(train_set) / (args.micro_batch_size * args.grad_accum_steps)
+    total_steps = args.total_steps or math.ceil(steps_per_epoch * args.epochs)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resume_path = resume_checkpoint(out_dir, args.resume, args.resume_latest)
+    source = resume_path or args.checkpoint
+    cfg, state = load_pretrained(source)
+    if not args.cpu_smoke and args.tokenizer is None:
+        args.tokenizer = "tokenizer.json"
     cfg.max_seq_len = max(cfg.max_seq_len, args.seq_len)
     cfg.use_fp8_linears = bool(args.use_fp8_linears)
     cfg.use_flash_attn = bool(args.use_flash_attn)
-    cfg.gradient_checkpointing = False
+    cfg.gradient_checkpointing = args.gradient_checkpointing
     model = RDTLanguageModel(cfg).to(device)
-    result = model.load_state_dict(state, strict=False)
-    if result.missing_keys or result.unexpected_keys:
-        print(f"警告：load_state_dict missing={len(result.missing_keys)} unexpected={len(result.unexpected_keys)}", flush=True)
+    load_weights(model, state)
+    del state
     if amp_dtype != torch.float32:
         model.set_rope_dtype(amp_dtype)
 
@@ -340,17 +276,27 @@ def main() -> None:
         device=device,
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(args.dtype == "fp16"))
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    start_step = 0
-    samples_seen = 0
-    resume_path = Path(args.resume) if args.resume else None
-    if args.resume_latest and resume_path is None:
-        resume_path = latest_sft_checkpoint(out_dir)
+    start_step = samples_seen = 0
     if resume_path is not None:
-        start_step, samples_seen = load_sft_checkpoint(model, optimizer, scaler, resume_path, device)
+        start_step, samples_seen = load_sft_checkpoint(optimizer, scaler, resume_path, device)
         print(f"已从 SFT checkpoint 恢复：{resume_path}，继续 step={start_step}, samples_seen={samples_seen:,}", flush=True)
 
+    if start_step >= total_steps:
+        print("SFT 已完成，无需更新")
+        return
+    train_loader = DataLoader(
+        train_set, batch_size=args.micro_batch_size,
+        sampler=EpochSampler(len(train_set), args.seed, samples_seen),
+        generator=torch.Generator().manual_seed(args.seed),
+        num_workers=args.num_workers, pin_memory=device.type == "cuda",
+        prefetch_factor=4 if args.num_workers else None,
+    )
+    val_loader = DataLoader(
+        val_set, batch_size=args.micro_batch_size, shuffle=False,
+        generator=torch.Generator().manual_seed(args.seed + 1),
+        num_workers=min(args.num_workers, 4), pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
+    )
     compile_enabled = False
     if args.compile:
         if importlib.util.find_spec("triton") is None:
@@ -368,34 +314,47 @@ def main() -> None:
         dtype=args.dtype,
         compile_enabled=compile_enabled,
         compile_mode=args.compile_mode,
-        gradient_checkpointing=False,
+        gradient_checkpointing=cfg.gradient_checkpointing,
         seq_len=args.seq_len,
         micro_batch_size=args.micro_batch_size,
         grad_accum_steps=args.grad_accum_steps,
         rdt_depth=args.rdt_depth,
         fixed_shape=True,
     )
-    attention_status = attention_sanity_check(amp_dtype if amp_dtype != torch.float32 else torch.bfloat16)
+    with torch.random.fork_rng():
+        attention_status = attention_sanity_check(amp_dtype if amp_dtype != torch.float32 else torch.bfloat16)
     if cfg.use_flash_attn and HAS_FLASH_ATTN2 and not attention_status.get("flash_attn2_ok", False):
         unwrap_model(model).set_use_flash_attn(False)
         cfg.use_flash_attn = False
         print("警告：FlashAttention2 sanity 失败，已降级到 SDPA", flush=True)
 
     print(f"SFT 数据：train={len(train_set):,} val={len(val_set):,} seq_len={args.seq_len}", flush=True)
-    print(f"checkpoint={resolve_checkpoint(args.checkpoint)}", flush=True)
+    print(f"checkpoint={resolve_checkpoint(source)}", flush=True)
     print(f"参数量={count_parameters(unwrap_model(model)):,} attention={attention_backend_name(cfg.use_flash_attn)} fp8={cfg.use_fp8_linears}", flush=True)
 
-    train_iter = cycle_loader(train_loader)
-    val_iter = cycle_loader(val_loader)
+    train_iter = iter(train_loader)
     model.train()
     logged_samples = 0
     rolling_loss = torch.zeros((), device=device)
     rolling_count = 0
     last_time = time.perf_counter()
-    last_saved_step = -1
+    last_saved_step = final_step = start_step - 1
+    writer = CheckpointWriter(args.sync_checkpoint)
+    updating = False
+
+    def save(reason):
+        nonlocal last_saved_step
+        if last_saved_step == final_step or updating:
+            return
+        writer.save(out_dir, model, optimizer, scaler, final_step, cfg, args.keep_last,
+                    args.tokenizer, reason, samples_seen=samples_seen)
+        last_saved_step = final_step
 
     try:
-        for step in range(start_step, total_steps):
+        overflow_retries = 0
+        while final_step + 1 < total_steps:
+            step = final_step + 1
+            writer.check()
             lr = cosine_lr(step, total_steps, args.lr, args.warmup_steps, args.min_lr_ratio)
             for group in optimizer.param_groups:
                 group["lr"] = lr
@@ -404,18 +363,17 @@ def main() -> None:
 
             # 先收集每个 micro-batch 的有效 token 数，用于按 token 数加权梯度。
             # 避免"assistant 内容短的 batch"和"内容长的 batch"获得相同梯度权重。
-            micro_inputs: list[tuple[torch.Tensor, torch.Tensor]] = []
-            micro_valid_tokens: list[int] = []
-            for _ in range(args.grad_accum_steps):
-                batch = next(train_iter)
+            if not overflow_retries:
+                batches = [next(train_iter) for _ in range(args.grad_accum_steps)]
+            valid_counts = [int((b["labels"] != IGNORE_INDEX).sum()) for b in batches]
+            total_valid_tokens = sum(valid_counts)
+            if not total_valid_tokens:
+                raise ValueError("整个累积步都没有有效标签")
+            for batch, n_valid in zip(batches, valid_counts):
+                if not n_valid:
+                    continue
                 input_ids = batch["input_ids"].to(device, non_blocking=True)
                 labels = batch["labels"].to(device, non_blocking=True)
-                n_valid = int((labels != IGNORE_INDEX).sum().item())
-                micro_inputs.append((input_ids, labels))
-                micro_valid_tokens.append(max(1, n_valid))
-            total_valid_tokens = max(1, sum(micro_valid_tokens))
-
-            for (input_ids, labels), n_valid in zip(micro_inputs, micro_valid_tokens):
                 autocast_ctx = (
                     torch.autocast(device_type="cuda", dtype=amp_dtype)
                     if amp_dtype != torch.float32
@@ -434,23 +392,33 @@ def main() -> None:
                     loss = raw_loss * (n_valid / total_valid_tokens)
                 scaler.scale(loss).backward()
                 step_loss = step_loss + loss.detach().float()
-                samples_seen += int(input_ids.size(0))
-                logged_samples += int(input_ids.size(0))
 
             if scaler.is_enabled():
                 scaler.unscale_(optimizer)
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            if not torch.isfinite(grad_norm).item():
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip or float("inf"))
+            norm, loss_value = torch.stack((grad_norm.float(), step_loss)).tolist()
+            if not math.isfinite(norm) or not math.isfinite(loss_value):
                 optimizer.zero_grad(set_to_none=True)
+                overflow_retries += 1
+                if not scaler.is_enabled() or not math.isfinite(loss_value) or overflow_retries > 16:
+                    raise FloatingPointError(f"step={step} loss={loss_value} grad_norm={norm}")
                 scaler.update()
-                print(f"警告：step={step} grad_norm 非有限，跳过 optimizer step", flush=True)
+                print(f"FP16 overflow: retry step={step} ({overflow_retries}/16)", flush=True)
                 continue
+            overflow_retries = 0
+            updating = True
             scaler.step(optimizer)
             scaler.update()
 
+            samples_seen += args.grad_accum_steps * args.micro_batch_size
+            logged_samples += args.grad_accum_steps * args.micro_batch_size
+            final_step = step
+            updating = False
             rolling_loss += step_loss
             rolling_count += 1
-            if step % args.log_every == 0:
+            if step % args.log_every == 0 or step % args.val_every == 0:
+                if device.type == "cuda":
+                    torch.cuda.current_stream().synchronize()
                 now = time.perf_counter()
                 dt = max(1e-6, now - last_time)
                 samples_s = logged_samples / dt
@@ -459,7 +427,7 @@ def main() -> None:
                 if step % args.val_every == 0:
                     val_loss = validate(
                         model,
-                        val_iter,
+                        val_loader,
                         device=device,
                         amp_dtype=amp_dtype,
                         recurrence_steps=args.rdt_depth,
@@ -473,14 +441,17 @@ def main() -> None:
                     last_time = now
                 tokens_s = samples_s * args.seq_len
                 mfu_text = ""
+                if device.type == "cuda":
+                    peak_gib = torch.cuda.max_memory_allocated(device) / 1024**3
+                    mfu_text = f" peak_alloc={peak_gib:.2f}GiB"
                 if args.peak_tflops > 0:
                     flops = estimated_train_flops_per_token(cfg, args.rdt_depth, args.seq_len) * tokens_s
-                    mfu_text = f" mfu={flops / (args.peak_tflops * 1e12) * 100:.2f}%"
-                eta = (total_steps - step - 1) / max(1e-6, (1.0 / max(1e-6, dt / max(1, args.log_every)))) / 3600.0
+                    mfu_text += f" mfu={flops / (args.peak_tflops * 1e12) * 100:.2f}%"
+                eta = (total_steps - step - 1) * dt / rolling_count / 3600.0
                 print(
                     f"step={step} loss={avg_loss:.4f} ppl={safe_ppl(avg_loss):.2f}{val_text} "
-                    f"lr={lr:.2e} grad_norm={float(grad_norm):.3f} samples_seen={samples_seen:,} "
-                    f"samples/s={samples_s:.1f} eta={eta:.2f}h{mfu_text}",
+                    f"lr={lr:.2e} grad_norm={norm:.3f} samples_seen={samples_seen:,} "
+                    f"samples/s={samples_s:.1f} tok/s={tokens_s:.0f} eta={eta:.2f}h{mfu_text}",
                     flush=True,
                 )
                 rolling_loss.zero_()
@@ -488,20 +459,13 @@ def main() -> None:
                 logged_samples = 0
 
             if args.save_every > 0 and step > 0 and step % args.save_every == 0:
-                path = save_sft_checkpoint(out_dir, model, optimizer, scaler, step, cfg, args.tokenizer, args.keep_last, samples_seen, "periodic")
-                print(f"已保存 SFT checkpoint：{path}", flush=True)
-                last_saved_step = step
-    except KeyboardInterrupt:
-        path = save_sft_checkpoint(out_dir, model, optimizer, scaler, max(0, step), cfg, args.tokenizer, args.keep_last, samples_seen, "keyboard_interrupt")
-        print(f"收到中断，已保存 SFT checkpoint：{path}", flush=True)
-        return
-
-    final_step = total_steps - 1
-    if last_saved_step != final_step:
-        path = save_sft_checkpoint(out_dir, model, optimizer, scaler, final_step, cfg, args.tokenizer, args.keep_last, samples_seen, "final")
-    else:
-        path = out_dir / "checkpoints" / f"step_{final_step:07d}"
-    print(f"SFT 结束，最终 checkpoint：{path}", flush=True)
+                save("periodic")
+        save("final")
+    except BaseException as exc:
+        save(f"exception:{type(exc).__name__}")
+        raise
+    finally:
+        writer.close()
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ def transformer_engine_fp8_context(enabled: bool):
     assert te is not None and te_recipe is not None
     fmt = getattr(te_recipe.Format, "HYBRID", None)
     try:
-        recipe = te_recipe.DelayedScaling(fp8_format=fmt, amax_history_len=16, amax_compute_algo="max")
+        recipe = te_recipe.DelayedScaling(fp8_format=fmt, amax_history_len=16, amax_compute_algo="max", reduce_amax=False)
     except TypeError:
         recipe = te_recipe.DelayedScaling(fp8_format=fmt)
 
@@ -70,7 +70,17 @@ def transformer_engine_fp8_context(enabled: bool):
 
 
 def te_fp8_available() -> bool:
-    return HAS_TRANSFORMER_ENGINE
+    if not HAS_TRANSFORMER_ENGINE or not torch.cuda.is_available():
+        return False
+    check = getattr(te, "is_fp8_available", None)
+    if check is None:
+        try:
+            from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+        except ImportError:
+            return False
+        check = FP8GlobalStateManager.is_fp8_available
+    status = check()
+    return bool(status[0] if isinstance(status, tuple) else status)
 
 
 def make_linear(in_features: int, out_features: int, *, bias: bool, use_te: bool) -> nn.Module:
@@ -241,7 +251,7 @@ class RDTLanguageModel(nn.Module):
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, (nn.Linear, nn.Embedding)):
             nn.init.normal_(module.weight, mean=0.0, std=self.cfg.init_std)
-        elif HAS_TRANSFORMER_ENGINE and hasattr(module, "weight") and isinstance(getattr(module, "weight"), torch.nn.Parameter):
+        elif HAS_TRANSFORMER_ENGINE and isinstance(module, te.Linear):
             nn.init.normal_(module.weight, mean=0.0, std=self.cfg.init_std)
 
     def _stable_recurrent_mix(self, x: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
@@ -274,11 +284,19 @@ class RDTLanguageModel(nn.Module):
             # 显式 ignore_index + reduction='sum' / valid_items，与分块路径归一化语义完全一致
             return F.cross_entropy(logits.float(), flat_target, ignore_index=IGNORE_INDEX, reduction="sum") / valid_items.to(dtype=torch.float32)
 
+        def chunk_loss(features, targets):
+            return F.cross_entropy(head(features).float(), targets, ignore_index=IGNORE_INDEX, reduction="sum")
+
         total = hidden.new_zeros((), dtype=torch.float32)
         for start in range(0, total_items, chunk_size):
-            end = min(start + chunk_size, total_items)
-            logits = head(flat_hidden[start:end])
-            total = total + F.cross_entropy(logits.float(), flat_target[start:end], ignore_index=IGNORE_INDEX, reduction="sum")
+            part = slice(start, start + chunk_size)
+            # Without recomputation autograd keeps every chunk's FP32 log-softmax alive.
+            if torch.is_grad_enabled():
+                loss = checkpoint(chunk_loss, flat_hidden[part], flat_target[part],
+                                  use_reentrant=False, preserve_rng_state=False)
+            else:
+                loss = chunk_loss(flat_hidden[part], flat_target[part])
+            total = total + loss
         return total / valid_items.to(dtype=total.dtype)
 
     def forward(
@@ -311,7 +329,9 @@ class RDTLanguageModel(nn.Module):
             x = self._stable_recurrent_mix(x, e)
             for block in self.blocks:
                 if self.cfg.gradient_checkpointing and self.training:
-                    x, block_aux = checkpoint(
+                    # TE must restore FP8 scaling state during activation recomputation.
+                    checkpoint_fn = te.distributed.checkpoint if self.cfg.use_fp8_linears and HAS_TRANSFORMER_ENGINE else checkpoint
+                    x, block_aux = checkpoint_fn(
                         lambda hidden, blk=block: blk(hidden, rope, residual_scale),
                         x,
                         use_reentrant=False,
@@ -332,8 +352,8 @@ class RDTLanguageModel(nn.Module):
                 main_loss = F.cross_entropy(
                     logits.float().reshape(-1, logits.size(-1)),
                     labels.reshape(-1),
-                    ignore_index=IGNORE_INDEX,
-                )
+                    ignore_index=IGNORE_INDEX, reduction="sum",
+                ) / (labels != IGNORE_INDEX).sum().clamp_min(1)
                 if mtp_labels is not None and mtp_weight > 0.0:
                     if self.mtp_head is None:
                         raise RuntimeError("mtp_weight > 0 需要在配置中启用 use_mtp_head")
@@ -341,8 +361,8 @@ class RDTLanguageModel(nn.Module):
                     mtp_loss = F.cross_entropy(
                         mtp_logits.float().reshape(-1, mtp_logits.size(-1)),
                         mtp_labels.reshape(-1),
-                        ignore_index=IGNORE_INDEX,
-                    )
+                        ignore_index=IGNORE_INDEX, reduction="sum",
+                    ) / (mtp_labels != IGNORE_INDEX).sum().clamp_min(1)
             else:
                 main_loss = self._chunked_ce_loss(x, labels, self.lm_head, int(logit_chunk_size))
                 if mtp_labels is not None and mtp_weight > 0.0:

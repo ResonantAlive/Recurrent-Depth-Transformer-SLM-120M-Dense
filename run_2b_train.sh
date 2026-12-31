@@ -37,21 +37,17 @@ if [[ ! -f "$TOKENIZER" ]]; then
   exit 1
 fi
 
-if [[ ! -d "$RAW_DATA_DIR" ]]; then
-  echo "找不到数据目录：$RAW_DATA_DIR" >&2
-  exit 1
-fi
-
 should_pretokenize=0
 if [[ "$RUN_PRETOKENIZE" == "1" || "$RUN_PRETOKENIZE" == "true" ]]; then
   should_pretokenize=1
 elif [[ "$RUN_PRETOKENIZE" == "auto" ]]; then
-  if [[ ! -f data/train_tokens/tokens.bin || ! -f data/val_tokens/tokens.bin ]]; then
+  if [[ ! -s data/train_tokens/tokens.bin || ! -s data/val_tokens/tokens.bin || ! -f data/train_tokens/meta.json || ! -f data/val_tokens/meta.json ]]; then
     should_pretokenize=1
   fi
 fi
 
 if [[ "$should_pretokenize" == "1" ]]; then
+  [[ -d "$RAW_DATA_DIR" ]] || { echo "找不到数据目录：$RAW_DATA_DIR" >&2; exit 1; }
   mapfile -t JSONL_FILES < <(find "$RAW_DATA_DIR" -type f -name "*.jsonl" | sort)
   if [[ "${#JSONL_FILES[@]}" -lt 1 ]]; then
     echo "数据目录下没有找到 jsonl：$RAW_DATA_DIR" >&2
@@ -76,13 +72,14 @@ should_memory_test=0
 if [[ "$RUN_MEMORY_TEST" == "1" || "$RUN_MEMORY_TEST" == "true" ]]; then
   should_memory_test=1
 elif [[ "$RUN_MEMORY_TEST" == "auto" ]]; then
-  if [[ ! -f "$CONFIG_TXT" ]]; then
+  if [[ ! -f "$CONFIG_TXT" ]] || ! grep -q dense_rdt_120m_config_txt_v2 "$CONFIG_TXT"; then
     should_memory_test=1
   fi
 fi
 
 if [[ "$should_memory_test" == "1" ]]; then
   python memory_test.py \
+    --tokenizer "$TOKENIZER" \
     --out "$CONFIG_TXT" \
     --seq_lens 512 1024 2048 \
     --dtype "$DTYPE" \
@@ -131,7 +128,7 @@ run_stage() {
     "$@"
 }
 
-run_stage A
+run_stage A --resume_latest
 run_stage B --resume_latest
 run_stage C --resume_latest
 run_stage D --resume_latest

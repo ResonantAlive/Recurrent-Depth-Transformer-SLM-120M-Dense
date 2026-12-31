@@ -111,7 +111,7 @@ python speed_estimate.py --tok_s 15000
 
 ## 6. 一键正式训练
 
-下面命令会自动按 A/B/C/D/E 顺序跑完，不需要手动切 stage。后续阶段会自动使用 `--resume_latest`。
+下面命令会自动按 A/B/C/D/E 顺序跑完，不需要手动切 stage。A 到 E 都会自动使用 `--resume_latest`。
 
 ```bash
 chmod +x run_2b_train.sh
@@ -288,7 +288,7 @@ python Infer.py \
 
 ## 14. 从当前 checkpoint 做 SFT
 
-先停止预训练进程。按一次 `Ctrl+C`，训练脚本会在退出前保存 checkpoint。
+先停止预训练进程。按一次 `Ctrl+C`，训练脚本会尝试保存最近完成的更新。如果优化器正在更新参数，则保留上次完整存档。等待进程退出后再重启。
 
 把原始 SFT JSONL 文件或目录路径填到 `SFT_RAW_DIR`，脚本会自动抽取 18000 条，转成 ChatML，并启动全参 SFT：
 

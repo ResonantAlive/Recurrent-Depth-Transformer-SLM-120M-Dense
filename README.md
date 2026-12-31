@@ -69,7 +69,7 @@ RDT_DEPTH_MID = 3
 RDT_DEPTH_FINAL = 4
 ```
 
-推荐分三段训练，保证每段 shape 固定，便于 `torch.compile` 和 CUDA kernel 复用：
+推荐分五段训练，保证每段 shape 固定，便于 `torch.compile` 和 CUDA kernel 复用：
 
 | Stage | Token 进度 | seq_len | depth |
 |---|---:|---:|---:|
@@ -107,9 +107,9 @@ RDT_DEPTH_FINAL = 4
 - 90GB RAM 服务器默认使用 `--data_cache_gb 60`，训练数据按块懒加载 LRU 缓存，不会启动时一次性读完整数据集。
 - CPU 预处理和训练数据预取默认建议 15 个 worker：`Pretokenizer.py --workers 15`，`train.py --prefetch_workers 15 --prefetch_batches 32`。
 - 不要主动开 gradient checkpointing，只有显存测试 OOM 时再让脚本自动启用。
-- 默认关闭逐 micro-step 的 loss 同步检查；如果排查 NaN，再加 `--loss_finite_check_every 1`。
+- 每个更新步合并检查 loss 和梯度范数。FP16 梯度溢出时降低缩放并重试同一批数据，最多重试 16 次。非有限 loss 或无法恢复的非有限梯度会终止训练。
 
-2B tokens 粗略计算：异步 stage 当前估算约为 `3.42 EFLOPs`。实际时间以训练日志中的 `tok/s` 为准，日志会打印 ETA。
+2B tokens 按当前五阶段估算约为 `3.156 EFLOPs`。实际时间以训练日志中的 `tok/s` 为准，日志会打印 ETA。
 
 ## Checkpoint
 
@@ -125,3 +125,24 @@ runs/dense_rdt_120m/checkpoints/step_0001000/
 ```
 
 `runs/dense_rdt_120m/checkpoints/latest.json` 会指向最新 checkpoint。
+
+### 续训和异步保存
+
+- 预训练一键脚本 A–E 都自动续训。SFT 一键脚本用 `RESUME_LATEST=1` 续训。要另起实验，请指定新的 `OUT_DIR`。不要让多个进程同时写同一目录。
+- 新版本按已消费的 token 或样本数定位数据。复现实验请保持数据、seed、batch、精度和训练计划一致。旧版本没有保存多线程取样顺序，首次迁移不能重现旧版原定的下一批数据。
+- 训练线程在当前 CUDA 流上排入快照复制，后台线程等待复制完成，再写临时目录、发布完整目录、更新 latest.json 并清理旧档。只允许一份快照在途。复制会占用带宽，磁盘跟不上时下一次保存会等待，退出前也会等待。默认 122M FP32 参数和 AdamW 双矩需要约 1.37 GiB 额外主机内存，另计框架和缓存。内存紧张时可给两个 Python 训练入口加 `--sync_checkpoint`。
+- 中断发生在 optimizer 更新中间时跳过紧急保存，以免写入部分更新的权重。强制杀进程、断电、磁盘故障时无法保证最新一步保存成功。重新启动时 `--resume_latest` 会按步数查找具备必要文件的完整目录。请只加载可信来源的 checkpoint。
+- 分块交叉熵在训练反向阶段重算分块，减少保留的 FP32 中间张量，代价是额外计算。需要比较吞吐时可调整 `--logit_chunk_size`，0 关闭分块。SFT 显存不足时可加 `--gradient_checkpointing`。
+- 预取器按提交顺序供给数据，CUDA 路径使用独立复制流、事件和固定页内存。可用 `--disable_prefetch` 对照。SFT 使用 DataLoader 预取，在 CPU 统计有效标签数，再按 microbatch 传输。
+- 显存测试 v2 使用实际 tokenizer 词表、已初始化 AdamW 状态和两次累积反向。预训练一键脚本自动重测旧版配置。更换 GPU、精度、注意力后端、模型或分块设置后请用 `RUN_MEMORY_TEST=1` 重测。编译模式还可能占用额外显存。
+- MFU 用实际深度、序列长度、输出头和因果注意力的有效三角区域估算，排除激活重算和优化器开销。日志吞吐排除验证时间，包含训练期间的数据等待和保存阻塞。SFT 的 tok/s 包括 padding。脚本默认 `PEAK_TFLOPS=419` 是参考值，请按实际 GPU 和精度填写非稀疏峰值，填 0 隐藏 MFU。混合 FP8/BF16 只有近似值。MFU 与设备忙碌时间占比是不同指标。
+- GPU 复测建议固定 seed、序列长度、深度与 batch，跳过预热后比较多组日志的 tok/s、MFU、peak_alloc 和保存期间的吞吐。另用 GPU 监控工具查看利用率、显存和 H2D 与计算是否重叠。
+
+### CPU 回归测试
+
+在项目根目录执行。第二条使用完整模型、32 个输入 token、深度 4 和一次 AdamW 更新，需预留约 2 GiB 临时磁盘空间及数 GiB 主机内存。测试使用临时目录。
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m unittest discover -s tests -v
+PYTHONPATH=. CUDA_VISIBLE_DEVICES='' python tests/full_cpu_smoke.py
+```

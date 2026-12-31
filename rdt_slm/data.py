@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import json
-import queue
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -132,6 +133,8 @@ class PackedTokenDataset:
         self.meta = json.loads(meta_path.read_text(encoding="utf-8"))
         dtype = np.dtype(self.meta["dtype"])
         self.tokens = np.memmap(bin_path, mode="r", dtype=dtype)
+        if int(self.meta.get("tokens", len(self.tokens))) != len(self.tokens):
+            raise ValueError(f"tokens.bin length does not match {meta_path}")
         if len(self.tokens) < 2:
             raise ValueError("token stream must contain at least two tokens")
         self.cache = TokenBlockCache(self.tokens, max_cache_gb=cache_gb, block_mb=cache_block_mb) if cache_gb > 0 else None
@@ -176,13 +179,18 @@ class PackedTokenDataset:
         starts = torch.randint(0, high, (batch_size,), generator=rng).numpy()
         total_len = seq_len + max_offset
         batch = torch.from_numpy(self._read_random_rows(starts, total_len))
-        if pin_memory and torch.cuda.is_available():
-            batch = batch.pin_memory()
+
         input_ids = batch[:, :seq_len].contiguous()
         labels = batch[:, 1 : seq_len + 1].contiguous()
         mtp_labels = None
         if mtp_offset > 1:
             mtp_labels = batch[:, mtp_offset : mtp_offset + seq_len].contiguous()
+        # contiguous() on a sliced pinned batch can allocate pageable memory.
+        if pin_memory:
+            input_ids = input_ids.pin_memory()
+            labels = labels.pin_memory()
+            if mtp_labels is not None:
+                mtp_labels = mtp_labels.pin_memory()
         return TokenBatch(input_ids=input_ids, labels=labels, mtp_labels=mtp_labels)
 
     def sample_batch(
@@ -216,6 +224,7 @@ class ThreadedBatchPrefetcher:
         mtp_offset: int,
         prefetch_batches: int,
         num_workers: int = 15,
+        seed_stride: int = 1,
     ):
         self.dataset = dataset
         self.batch_size = int(batch_size)
@@ -223,52 +232,48 @@ class ThreadedBatchPrefetcher:
         self.device = device
         self.mtp_offset = int(mtp_offset)
         self.num_workers = max(1, int(num_workers))
-        self.queue: queue.Queue[TokenBatch | BaseException | None] = queue.Queue(maxsize=max(1, int(prefetch_batches)))
-        self.stop_event = threading.Event()
-        self.threads: list[threading.Thread] = []
-        for worker_id in range(self.num_workers):
-            thread = threading.Thread(
-                target=self._worker,
-                args=(int(seed) + worker_id * 104729,),
-                name=f"rdt-batch-prefetch-{worker_id}",
-                daemon=True,
-            )
-            thread.start()
-            self.threads.append(thread)
+        self.pool = ThreadPoolExecutor(self.num_workers, thread_name_prefix="rdt-read")
+        self.seed = int(seed)
+        self.seed_stride = seed_stride
+        self.pending = deque()
+        self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        self.copier = ThreadPoolExecutor(1, thread_name_prefix="rdt-h2d") if self.stream else None
+        for _ in range(max(1, prefetch_batches)):
+            self._submit()
+        if self.copier:
+            self.ready = self.copier.submit(self._transfer, self.pending.popleft())
 
-    def _worker(self, seed: int) -> None:
-        rng = torch.Generator()
-        rng.manual_seed(seed)
-        try:
-            while not self.stop_event.is_set():
-                batch = self.dataset.sample_batch_cpu(
-                    self.batch_size,
-                    self.seq_len,
-                    rng=rng,
-                    mtp_offset=self.mtp_offset,
-                    pin_memory=self.device.type == "cuda",
-                )
-                while not self.stop_event.is_set():
-                    try:
-                        self.queue.put(batch, timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
-        except BaseException as exc:
-            try:
-                self.queue.put_nowait(exc)
-            except queue.Full:
-                pass
+    def _submit(self):
+        # Assign seeds on submission so completion order cannot change sample order.
+        rng = torch.Generator().manual_seed(self.seed)
+        self.seed += self.seed_stride
+        self.pending.append(self.pool.submit(
+            self.dataset.sample_batch_cpu, self.batch_size, self.seq_len, rng=rng,
+            mtp_offset=self.mtp_offset, pin_memory=self.stream is not None,
+        ))
+
+    def _transfer(self, future):
+        cpu = future.result()
+        with torch.cuda.stream(self.stream):
+            return cpu.to_device(self.device), self.stream.record_event()
 
     def next(self) -> TokenBatch:
-        item = self.queue.get()
-        if isinstance(item, BaseException):
-            raise item
-        if item is None:
-            raise RuntimeError("prefetcher has been closed")
-        return item.to_device(self.device)
+        self._submit()
+        future = self.pending.popleft()
+        if not self.copier:
+            return future.result()
+        batch, event = self.ready.result()
+        self.ready = self.copier.submit(self._transfer, future)
+        current = torch.cuda.current_stream(self.device)
+        current.wait_event(event)
+        for tensor in (batch.input_ids, batch.labels, batch.mtp_labels):
+            if tensor is not None:
+                tensor.record_stream(current)
+        return batch
 
     def close(self) -> None:
-        self.stop_event.set()
-        for thread in self.threads:
-            thread.join(timeout=2.0)
+        # Never unmap tokens.bin while a reader is still running.
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        if self.copier:
+            self.copier.shutdown(wait=True, cancel_futures=True)
+        self.pending.clear()

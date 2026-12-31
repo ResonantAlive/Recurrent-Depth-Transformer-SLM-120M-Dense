@@ -10,8 +10,6 @@ import argparse
 import importlib.util
 import json
 import math
-import os
-import shutil
 import time
 import warnings
 from contextlib import nullcontext
@@ -20,12 +18,13 @@ from pathlib import Path
 import torch
 from torch.optim import AdamW
 
+from rdt_slm.checkpoints import CheckpointWriter, load_weights, resume_checkpoint
 from rdt_slm.config import RDTConfig
 from rdt_slm.data import MAX_DATA_CACHE_GB, PackedTokenDataset, ThreadedBatchPrefetcher, TokenBatch
 from rdt_slm.env_check import attention_sanity_check, print_environment_health
 from rdt_slm.model import (
     HAS_FLASH_ATTN2,
-    HAS_TRANSFORMER_ENGINE,
+    te_fp8_available,
     RDTLanguageModel,
     attention_backend_name,
     count_parameters,
@@ -290,128 +289,6 @@ def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
     return getattr(model, "_orig_mod", model)
 
 
-def list_checkpoints(out_dir: Path) -> list[Path]:
-    ckpt_dir = out_dir / "checkpoints"
-    if not ckpt_dir.exists():
-        return []
-    dirs = [p for p in ckpt_dir.glob("step_*") if p.is_dir()]
-    files = [p for p in ckpt_dir.glob("step_*.pt") if p.is_file()]
-    return sorted(dirs + files)
-
-
-def latest_checkpoint_path(out_dir: Path) -> Path | None:
-    latest_json = out_dir / "checkpoints" / "latest.json"
-    if latest_json.exists():
-        data = json.loads(latest_json.read_text(encoding="utf-8"))
-        path = out_dir / data["checkpoint"]
-        if path.exists():
-            return path
-    latest_pt = out_dir / "checkpoints" / "latest.pt"
-    if latest_pt.exists():
-        return latest_pt
-    ckpts = list_checkpoints(out_dir)
-    return ckpts[-1] if ckpts else None
-
-
-def write_hf_config(path: Path, cfg: RDTConfig) -> None:
-    data = cfg.to_dict()
-    data.update(
-        {
-            "model_type": "dense_rdt_slm",
-            "architectures": ["RDTLanguageModel"],
-            "auto_map_note": "这是自定义纯 PyTorch 模型，请用本仓库 rdt_slm.model.RDTLanguageModel 加载。",
-        }
-    )
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def copy_tokenizer_to_checkpoint(tokenizer_path: str | None, checkpoint_dir: Path) -> None:
-    if not tokenizer_path:
-        return
-    src = Path(tokenizer_path)
-    if not src.exists() or not src.is_file():
-        return
-    shutil.copy2(src, checkpoint_dir / src.name)
-    config_src = src.with_name("tokenizer_config.json")
-    if config_src.exists() and config_src.is_file():
-        shutil.copy2(config_src, checkpoint_dir / config_src.name)
-
-
-def save_checkpoint(
-    out_dir: Path,
-    model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    scaler: torch.amp.GradScaler,
-    step: int,
-    cfg: RDTConfig,
-    keep_last: int,
-    tokens_seen: int,
-    current_seq_len: int,
-    current_depth: int,
-    tokenizer_path: str | None,
-    reason: str = "periodic",
-) -> Path:
-    raw_model = unwrap_model(model)
-    ckpt_dir = out_dir / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    write_hf_config(out_dir / "config.json", cfg)
-
-    name = f"step_{step:07d}"
-    final_dir = ckpt_dir / name
-    tmp_dir = ckpt_dir / f".{name}.tmp"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True)
-    write_hf_config(tmp_dir / "config.json", cfg)
-    (tmp_dir / "generation_config.json").write_text(
-        json.dumps({"max_length": cfg.max_seq_len, "do_sample": True, "temperature": 0.8, "top_k": 50}, indent=2),
-        encoding="utf-8",
-    )
-    (tmp_dir / "README.md").write_text(
-        "# Dense-RDT SLM Checkpoint\n\n"
-        "这是 train.py 自动保存的 Hugging Face 仓库风格 checkpoint 目录。\n\n"
-        "- `pytorch_model.bin`：模型权重\n"
-        "- `trainer_state.pt`：optimizer/scaler/RNG/tokens_seen 等训练恢复状态\n"
-        "- `config.json`：模型结构配置\n",
-        encoding="utf-8",
-    )
-    torch.save(raw_model.state_dict(), tmp_dir / "pytorch_model.bin")
-    torch.save(
-        {
-            "optimizer": optimizer.state_dict(),
-            "scaler": scaler.state_dict(),
-            "step": int(step),
-            "tokens_seen": int(tokens_seen),
-            "current_seq_len": int(current_seq_len),
-            "current_depth": int(current_depth),
-            "reason": reason,
-            "rng_cpu": torch.random.get_rng_state(),
-            "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
-        },
-        tmp_dir / "trainer_state.pt",
-    )
-    copy_tokenizer_to_checkpoint(tokenizer_path, tmp_dir)
-    if final_dir.exists():
-        shutil.rmtree(final_dir)
-    os.replace(tmp_dir, final_dir)
-
-    latest_payload = {"checkpoint": f"checkpoints/{name}", "step": int(step), "tokens_seen": int(tokens_seen)}
-    latest_tmp = ckpt_dir / "latest.json.tmp"
-    latest_tmp.write_text(json.dumps(latest_payload, indent=2), encoding="utf-8")
-    os.replace(latest_tmp, ckpt_dir / "latest.json")
-
-    old = [p for p in list_checkpoints(out_dir) if p.name.startswith("step_")][:-keep_last]
-    for path in old:
-        try:
-            if path.is_dir():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
-        except OSError as exc:
-            print(f"警告：删除旧 checkpoint 失败：{path}，原因：{exc}", flush=True)
-    return final_dir
-
-
 def load_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -419,27 +296,14 @@ def load_checkpoint(
     path: Path,
     device: torch.device,
 ) -> tuple[int, int, int | None, int | None]:
-    def load_model_state_safely(state_dict: dict) -> None:
-        result = unwrap_model(model).load_state_dict(state_dict, strict=False)
-        missing = list(getattr(result, "missing_keys", []))
-        unexpected = list(getattr(result, "unexpected_keys", []))
-        if missing:
-            print(f"警告：checkpoint 缺少 {len(missing)} 个模型参数，已使用当前初始化值，例如：{missing[:5]}", flush=True)
-        if unexpected:
-            print(f"警告：checkpoint 有 {len(unexpected)} 个当前模型不用的参数，例如：{unexpected[:5]}", flush=True)
-
-    def load_optimizer_state_safely(state_dict: dict) -> None:
-        try:
-            optimizer.load_state_dict(state_dict)
-        except ValueError as exc:
-            print(f"警告：optimizer state 与当前参数组不匹配，已跳过 optimizer 恢复：{exc}", flush=True)
-
     if path.is_dir():
         model_state = torch.load(path / "pytorch_model.bin", map_location="cpu", weights_only=False)
         trainer_state = torch.load(path / "trainer_state.pt", map_location="cpu", weights_only=False)
-        load_model_state_safely(model_state)
-        load_optimizer_state_safely(trainer_state["optimizer"])
-        if "scaler" in trainer_state:
+        if "tokens_seen" not in trainer_state:
+            raise ValueError("Pretraining resume requires a pretraining checkpoint")
+        load_weights(unwrap_model(model), model_state)
+        optimizer.load_state_dict(trainer_state["optimizer"])
+        if trainer_state.get("scaler"):
             scaler.load_state_dict(trainer_state["scaler"])
         if "rng_cpu" in trainer_state:
             torch.random.set_rng_state(trainer_state["rng_cpu"])
@@ -453,9 +317,9 @@ def load_checkpoint(
         )
 
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    load_model_state_safely(ckpt["model"])
-    load_optimizer_state_safely(ckpt["optimizer"])
-    if "scaler" in ckpt:
+    load_weights(unwrap_model(model), ckpt["model"])
+    optimizer.load_state_dict(ckpt["optimizer"])
+    if ckpt.get("scaler"):
         scaler.load_state_dict(ckpt["scaler"])
     if "rng_cpu" in ckpt:
         torch.random.set_rng_state(ckpt["rng_cpu"])
@@ -468,20 +332,15 @@ class SyntheticDataset:
     def __init__(self, vocab_size: int, seed: int):
         self.vocab_size = vocab_size
         self.seed = seed
-        self.rng_by_device: dict[str, torch.Generator] = {}
 
-    def sample_batch(self, batch_size: int, seq_len: int, device: torch.device, mtp_offset: int = 0) -> TokenBatch:
-        key = str(device)
-        if key not in self.rng_by_device:
-            rng = torch.Generator(device=device)
-            rng.manual_seed(self.seed)
-            self.rng_by_device[key] = rng
+    def sample_batch(self, batch_size: int, seq_len: int, device: torch.device, mtp_offset: int = 0, seed: int | None = None) -> TokenBatch:
+        rng = torch.Generator(device=device).manual_seed(self.seed if seed is None else seed)
         max_offset = max(1, int(mtp_offset))
         x = torch.randint(
             0,
             self.vocab_size,
             (batch_size, seq_len + max_offset),
-            generator=self.rng_by_device[key],
+            generator=rng,
             device=device,
         )
         mtp_labels = x[:, max_offset : max_offset + seq_len].contiguous() if mtp_offset > 1 else None
@@ -526,14 +385,14 @@ def build_config(args: argparse.Namespace, vocab_size: int) -> RDTConfig:
     )
 
 
-def estimated_train_flops_per_token(cfg: RDTConfig, recurrence_steps: int, seq_len: int) -> float:
-    params = cfg.vocab_size * cfg.d_model
+def estimated_train_flops_per_token(cfg: RDTConfig, recurrence_steps: int, seq_len: int, mtp: bool = False) -> float:
+    params = cfg.vocab_size * cfg.d_model * (1 + int(mtp))
     head_dim = cfg.d_model // cfg.n_heads
     qkv_params = cfg.d_model * (cfg.n_heads + 2 * cfg.n_kv_heads) * head_dim
     attn_params = qkv_params + cfg.n_heads * head_dim * cfg.d_model
     dense_ffn_params = 3 * cfg.d_model * cfg.ffn_hidden_size
     params += recurrence_steps * cfg.n_layers * (attn_params + dense_ffn_params)
-    attn_quadratic = recurrence_steps * cfg.n_layers * 12.0 * seq_len * cfg.n_heads * head_dim
+    attn_quadratic = recurrence_steps * cfg.n_layers * 6.0 * (seq_len + 1) * cfg.n_heads * head_dim
     return 6.0 * params + attn_quadratic
 
 
@@ -562,14 +421,11 @@ def run_validation(
 ) -> dict[str, float]:
     was_training = model.training
     model.eval()
-    loss_sum = 0.0
-    main_sum = 0.0
-    mtp_sum = 0.0
-    for _ in range(val_batches):
-        if isinstance(dataset, SyntheticDataset):
-            batch = dataset.sample_batch(micro_batch, seq_len, device, mtp_offset=mtp_offset)
-        else:
-            batch = dataset.sample_batch(micro_batch, seq_len, device, mtp_offset=mtp_offset)
+    totals = torch.zeros(3, device=device)
+    rng = torch.Generator().manual_seed(42)
+    for i in range(val_batches):
+        kwargs = {"seed": dataset.seed + i} if isinstance(dataset, SyntheticDataset) else {"rng": rng}
+        batch = dataset.sample_batch(micro_batch, seq_len, device, mtp_offset=mtp_offset, **kwargs)
         autocast_ctx = (
             torch.autocast(device_type="cuda", dtype=amp_dtype)
             if device.type == "cuda" and amp_dtype != torch.float32
@@ -585,13 +441,9 @@ def run_validation(
                 mtp_weight=mtp_weight,
                 logit_chunk_size=logit_chunk_size,
             )
-        loss_sum += float(out["loss"].detach().float().item())
-        main_sum += float(out["main_loss"].detach().float().item())
-        mtp_sum += float(out["mtp_loss"].detach().float().item())
-    if was_training:
-        model.train()
-    denom = max(1, val_batches)
-    return {"loss": loss_sum / denom, "main_loss": main_sum / denom, "mtp_loss": mtp_sum / denom}
+        totals += torch.stack([out["loss"], out["main_loss"], out["mtp_loss"]])
+    model.train(was_training)
+    return dict(zip(("loss", "main_loss", "mtp_loss"), (totals / val_batches).tolist()))
 
 
 def main() -> None:
@@ -599,7 +451,8 @@ def main() -> None:
     parser.add_argument("--data_dir", default=DEFAULT_TRAIN_DATA_DIR)
     parser.add_argument("--val_data_dir", default=DEFAULT_VAL_DATA_DIR)
     parser.add_argument("--tokenizer", default=None)
-    parser.add_argument("--out_dir", default="runs/dense_rdt_120m")
+    parser.add_argument("--out_dir", default=None)
+    parser.add_argument("--sync_checkpoint", action="store_true")
     parser.add_argument("--config_txt", default=None)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--resume_latest", action="store_true")
@@ -652,7 +505,7 @@ def main() -> None:
     parser.add_argument("--val_data_cache_gb", type=float, default=0.0)
     parser.add_argument("--data_cache_block_mb", type=int, default=64)
     parser.add_argument("--logit_chunk_size", type=int, default=8192)
-    parser.add_argument("--loss_finite_check_every", type=int, default=0, help="每隔 N step 做一次 loss 非有限同步检查；0 表示关闭以减少 CPU/GPU 同步")
+    parser.add_argument("--loss_finite_check_every", type=int, default=0, help="兼容旧命令；现在每步与梯度共同检查")
     parser.add_argument("--mtp_weight", type=float, default=0.0)
     parser.add_argument("--d_model", type=int, default=1024)
     parser.add_argument("--n_layers", type=int, default=6)
@@ -667,8 +520,8 @@ def main() -> None:
     apply_stage_args(args)
     validate_positive_args(args)
 
-    if args.use_fp8_linears and not HAS_TRANSFORMER_ENGINE:
-        print("警告：未检测到 Transformer Engine，已关闭 FP8 Linear；当前不会使用伪 FP8。", flush=True)
+    if args.use_fp8_linears and not te_fp8_available():
+        print("警告：当前环境不支持 Transformer Engine FP8，已关闭 FP8 Linear；当前不会使用伪 FP8。", flush=True)
         args.use_fp8_linears = False
     if not args.smoke and not args.tokenizer:
         raise SystemExit("真实训练必须提供 --tokenizer；默认训练数据目录为 data/train_tokens，验证数据目录为 data/val_tokens")
@@ -692,11 +545,13 @@ def main() -> None:
     if device.type == "cuda" and args.dtype == "bf16" and not torch.cuda.is_bf16_supported():
         raise RuntimeError("当前 CUDA 设备不支持 BF16；请改用 --dtype fp16 或 fp32")
 
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir or ("runs/smoke" if args.smoke else "runs/dense_rdt_120m"))
     out_dir.mkdir(parents=True, exist_ok=True)
     config_txt = load_memory_config(args.config_txt)
 
     if args.smoke:
+        config_txt = {}
+        args.peak_tflops = 0
         vocab_size = 1024
         dataset = SyntheticDataset(vocab_size, args.seed + 1)
         val_dataset = SyntheticDataset(vocab_size, args.seed + 2)
@@ -707,7 +562,6 @@ def main() -> None:
         args.grad_accum_steps = 2
         args.seq_len = args.smoke_seq_len
         args.rdt_depth = 2
-        args.mtp_weight = min(args.mtp_weight, 0.0)
         args.use_depth_schedule = False
         args.use_length_schedule = False
         print("模式：冒烟训练，不读取真实数据，不启动正式训练", flush=True)
@@ -728,6 +582,12 @@ def main() -> None:
         print(f"验证数据缓存：{val_dataset.cache_info()}", flush=True)
 
     cfg = build_config(args, vocab_size)
+    if config_txt.get("format") == "dense_rdt_120m_config_txt_v2" and device.type == "cuda":
+        expected = {"device": torch.cuda.get_device_name(device), "dtype": args.dtype,
+                    "fp8": cfg.use_fp8_linears, "logit_chunk_size": args.logit_chunk_size}
+        mismatch = [k for k, value in expected.items() if config_txt.get(k) != value]
+        if mismatch:
+            raise RuntimeError(f"显存配置不匹配 {mismatch}，请用 RUN_MEMORY_TEST=1 重测")
     fixed_seq_len = args.seq_len
     fixed_rdt_depth = args.rdt_depth
     if fixed_seq_len > cfg.max_seq_len:
@@ -740,6 +600,8 @@ def main() -> None:
             raise ValueError(f"验证 token 数必须至少为 {required_seq_len + 4}，当前只有 {len(val_dataset.tokens)}")
 
     model = RDTLanguageModel(cfg).to(device)
+    if config_txt.get("params", count_parameters(model)) != count_parameters(model):
+        raise ValueError("显存配置的模型参数量不匹配，请重新运行 memory_test.py")
     if device.type == "cuda" and amp_dtype != torch.float32:
         model.set_rope_dtype(amp_dtype)
     raw_model = model
@@ -775,18 +637,15 @@ def main() -> None:
     tokens_seen = 0
     restored_seq_len = None
     restored_depth = None
-    resume_path = Path(args.resume) if args.resume else None
-    if args.resume_latest and resume_path is None:
-        resume_path = latest_checkpoint_path(out_dir)
+    resume_path = resume_checkpoint(out_dir, args.resume, args.resume_latest)
     if resume_path is not None:
         start_step, tokens_seen, restored_seq_len, restored_depth = load_checkpoint(model, optimizer, scaler, resume_path, device)
         print(f"已从 checkpoint 恢复：{resume_path}，继续 step={start_step}，tokens_seen={tokens_seen:,}", flush=True)
 
-    if args.stage and tokens_seen < args.stage_start_tokens:
-        print(
-            f"警告：当前 stage={args.stage} 设计起点为 tokens_seen>={args.stage_start_tokens:,}，"
-            f"但当前 checkpoint tokens_seen={tokens_seen:,}。请确认没有跳过前一阶段。",
-            flush=True,
+    if not args.smoke and args.stage and tokens_seen < args.stage_start_tokens:
+        raise RuntimeError(
+            f"当前 stage={args.stage} 设计起点为 tokens_seen>={args.stage_start_tokens:,}，"
+            f"但当前 checkpoint tokens_seen={tokens_seen:,}。请先完成前一阶段。"
         )
     if args.use_length_schedule or args.use_depth_schedule:
         print("警告：已启用动态 schedule，shape/depth 会变化，不利于 CUDA Graph 和 torch.compile 复用", flush=True)
@@ -807,8 +666,8 @@ def main() -> None:
         print("MTP：默认关闭，用于保持约 120M 参数量；开启会额外增加 vocab_size*d_model 参数", flush=True)
     print("稳定性：RoPE cache 保持 FP32；RMSNorm/input_gate/state_log_decay 等一维参数不做 weight decay", flush=True)
 
-    display_seq_len = restored_seq_len or (seq_len_for_token_progress(tokens_seen, args.total_train_tokens) if args.use_length_schedule else fixed_seq_len)
-    display_depth = restored_depth or (min(args.rdt_depth_max, depth_for_token_progress(tokens_seen, args.total_train_tokens)) if args.use_depth_schedule else fixed_rdt_depth)
+    display_seq_len = (restored_seq_len or seq_len_for_token_progress(tokens_seen, args.total_train_tokens)) if args.use_length_schedule else fixed_seq_len
+    display_depth = (restored_depth or min(args.rdt_depth_max, depth_for_token_progress(tokens_seen, args.total_train_tokens))) if args.use_depth_schedule else fixed_rdt_depth
     display_micro, display_accum = batch_settings(
         config_txt,
         display_seq_len,
@@ -830,7 +689,8 @@ def main() -> None:
         rdt_depth=display_depth,
         fixed_shape=not (args.use_length_schedule or args.use_depth_schedule),
     )
-    attention_status = attention_sanity_check(amp_dtype if amp_dtype != torch.float32 else torch.bfloat16)
+    with torch.random.fork_rng():
+        attention_status = attention_sanity_check(amp_dtype if amp_dtype != torch.float32 else torch.bfloat16)
     if cfg.use_flash_attn and HAS_FLASH_ATTN2 and not attention_status.get("flash_attn2_ok", False):
         raw_model.set_use_flash_attn(False)
         cfg.use_flash_attn = False
@@ -846,6 +706,8 @@ def main() -> None:
     print(f"配置：d_model={cfg.d_model}, layers={cfg.n_layers}, heads={cfg.n_heads}/{cfg.n_kv_heads}, dense_ffn_hidden={cfg.ffn_hidden_size}", flush=True)
 
     stop_tokens = args.stop_tokens if args.stop_tokens > 0 else args.total_train_tokens
+    if args.stage and start_step >= args.total_steps and tokens_seen < stop_tokens:
+        raise RuntimeError("阶段尚未完成，请增加 --total_steps")
     if start_step >= args.total_steps or tokens_seen >= stop_tokens:
         print(
             f"无需继续训练：start_step={start_step}, total_steps={args.total_steps}, "
@@ -855,8 +717,8 @@ def main() -> None:
         return
 
     model.train()
-    train_rng = torch.Generator()
-    train_rng.manual_seed(args.seed + 10)
+    writer = CheckpointWriter(args.sync_checkpoint)
+    logged_flops = 0.0
     rolling_loss = torch.zeros((), device=device, dtype=torch.float32)
     rolling_main_loss = torch.zeros((), device=device, dtype=torch.float32)
     rolling_mtp_loss = torch.zeros((), device=device, dtype=torch.float32)
@@ -864,8 +726,8 @@ def main() -> None:
     logged_tokens = 0
     last_time = time.perf_counter()
     last_saved_step = None
-    current_seq_len = restored_seq_len or (seq_len_for_token_progress(tokens_seen, args.total_train_tokens) if args.use_length_schedule else fixed_seq_len)
-    current_depth = restored_depth or (min(args.rdt_depth_max, depth_for_token_progress(tokens_seen, args.total_train_tokens)) if args.use_depth_schedule else fixed_rdt_depth)
+    current_seq_len = display_seq_len
+    current_depth = display_depth
     pending_seq_len = None
     pending_seq_step = None
     last_grad_norm = 0.0
@@ -883,8 +745,9 @@ def main() -> None:
     def get_train_batch(micro_batch: int, seq_len: int, mtp_offset: int, step_seed: int) -> TokenBatch:
         nonlocal prefetcher, prefetch_shape
         if isinstance(dataset, SyntheticDataset):
-            return dataset.sample_batch(micro_batch, seq_len, device, mtp_offset=mtp_offset)
+            return dataset.sample_batch(micro_batch, seq_len, device, mtp_offset=mtp_offset, seed=dataset.seed + step_seed)
         if args.disable_prefetch or args.prefetch_batches <= 0:
+            train_rng = torch.Generator().manual_seed(args.seed + 1000003 + step_seed)
             return dataset.sample_batch(micro_batch, seq_len, device, rng=train_rng, mtp_offset=mtp_offset)
         shape = (micro_batch, seq_len, mtp_offset)
         if prefetcher is None or prefetch_shape != shape:
@@ -900,6 +763,7 @@ def main() -> None:
                 seq_len=seq_len,
                 device=device,
                 seed=args.seed + 1000003 + step_seed,
+                seed_stride=micro_batch * seq_len,
                 mtp_offset=mtp_offset,
                 prefetch_batches=args.prefetch_batches,
                 num_workers=args.prefetch_workers,
@@ -907,35 +771,22 @@ def main() -> None:
             prefetch_shape = shape
         return prefetcher.next()
 
-    def maybe_save_on_exception(exc: BaseException) -> Path | None:
-        if final_step < start_step:
-            return None
-        try:
-            optimizer.zero_grad(set_to_none=True)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            path = save_checkpoint(
-                out_dir,
-                model,
-                optimizer,
-                scaler,
-                final_step,
-                cfg,
-                args.keep_last,
-                tokens_seen,
-                current_seq_len,
-                current_depth,
-                args.tokenizer,
-                reason=f"exception:{type(exc).__name__}",
-            )
-            print(f"异常退出前已保存 checkpoint：{path}", flush=True)
-            return path
-        except Exception as save_exc:
-            print(f"警告：异常退出时保存 checkpoint 失败：{type(save_exc).__name__}: {save_exc}", flush=True)
-            return None
+    updating = False
+
+    def save(reason):
+        nonlocal last_saved_step
+        if final_step < start_step or final_step == last_saved_step or updating:
+            return
+        writer.save(out_dir, model, optimizer, scaler, final_step, cfg, args.keep_last,
+                    args.tokenizer, reason, tokens_seen=tokens_seen,
+                    current_seq_len=current_seq_len, current_depth=current_depth)
+        last_saved_step = final_step
 
     try:
-        for step in range(start_step, args.total_steps):
+        overflow_retries = 0
+        while final_step + 1 < args.total_steps:
+            step = final_step + 1
+            writer.check()
             if tokens_seen >= stop_tokens:
                 print(f"达到目标 token 数，停止训练：tokens_seen={tokens_seen:,}, stop_tokens={stop_tokens:,}", flush=True)
                 break
@@ -1002,9 +853,8 @@ def main() -> None:
             step_loss = torch.zeros((), device=device, dtype=torch.float32)
             step_main_loss = torch.zeros((), device=device, dtype=torch.float32)
             step_mtp_loss = torch.zeros((), device=device, dtype=torch.float32)
-            bad_loss = False
             for micro_step in range(grad_accum):
-                batch = get_train_batch(micro_batch, seq_len, mtp_offset, step * max(1, grad_accum) + micro_step)
+                batch = get_train_batch(micro_batch, seq_len, mtp_offset, tokens_seen + micro_step * micro_batch * seq_len)
                 autocast_ctx = (
                     torch.autocast(device_type="cuda", dtype=amp_dtype)
                     if device.type == "cuda" and amp_dtype != torch.float32
@@ -1022,33 +872,27 @@ def main() -> None:
                     )
                     raw_loss = out["loss"]
                     loss = raw_loss / grad_accum
-                if args.loss_finite_check_every > 0 and step % args.loss_finite_check_every == 0:
-                    if not torch.isfinite(raw_loss.detach()).item():
-                        bad_loss = True
-                        print(f"警告：step={step} loss 非有限，已丢弃本 step 梯度", flush=True)
-                        break
                 scaler.scale(loss).backward()
                 step_loss = step_loss + loss.detach().float()
                 step_main_loss = step_main_loss + out["main_loss"].detach().float() / grad_accum
                 step_mtp_loss = step_mtp_loss + out["mtp_loss"].detach().float() / grad_accum
 
-            if bad_loss:
-                optimizer.zero_grad(set_to_none=True)
-                close_prefetcher()
-                continue
-
             if scaler.is_enabled():
                 scaler.unscale_(optimizer)
             max_norm = args.grad_clip if args.grad_clip > 0 else float("inf")
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-            if not torch.isfinite(grad_norm).item():
+            last_grad_norm, loss_value = torch.stack((grad_norm.float(), step_loss)).tolist()
+            if not math.isfinite(last_grad_norm) or not math.isfinite(loss_value):
                 optimizer.zero_grad(set_to_none=True)
-                if scaler.is_enabled():
-                    scaler.update()
-                print(f"警告：step={step} grad_norm 非有限，已跳过 optimizer step", flush=True)
+                overflow_retries += 1
+                if not scaler.is_enabled() or not math.isfinite(loss_value) or overflow_retries > 16:
+                    raise FloatingPointError(f"step={step} loss={loss_value} grad_norm={last_grad_norm}")
+                scaler.update()
+                print(f"FP16 overflow: retry step={step} ({overflow_retries}/16)", flush=True)
                 close_prefetcher()
                 continue
-            last_grad_norm = float(grad_norm.detach().item())
+            overflow_retries = 0
+            updating = True
             scaler.step(optimizer)
             scaler.update()
 
@@ -1056,22 +900,29 @@ def main() -> None:
             tokens_seen += tokens_this_step
             logged_tokens += tokens_this_step
             final_step = step
+            updating = False
+            logged_flops += tokens_this_step * estimated_train_flops_per_token(cfg, recurrence_steps, seq_len, mtp_offset > 1)
 
             rolling_loss += step_loss
             rolling_main_loss += step_main_loss
             rolling_mtp_loss += step_mtp_loss
             rolling_count += 1
 
-            should_log = step % args.log_every == 0 or args.smoke
+            should_log = step % args.log_every == 0 or step % args.val_every == 0 or args.smoke
             if should_log:
+                if device.type == "cuda":
+                    torch.cuda.current_stream().synchronize()
                 now = time.perf_counter()
                 dt = max(1e-6, now - last_time)
                 tok_s = logged_tokens / dt
                 mfu_text = ""
+                if device.type == "cuda":
+                    peak_gib = torch.cuda.max_memory_allocated(device) / 1024**3
+                    mfu_text = f" peak_alloc={peak_gib:.2f}GiB"
                 if args.peak_tflops > 0:
-                    flops = estimated_train_flops_per_token(cfg, recurrence_steps, seq_len) * tok_s
+                    flops = logged_flops / dt
                     mfu = flops / (args.peak_tflops * 1e12)
-                    mfu_text = f" mfu={mfu * 100:.2f}%"
+                    mfu_text += f" mfu={mfu * 100:.2f}%"
                 remaining_tokens = max(0, stop_tokens - tokens_seen)
                 eta_hours = remaining_tokens / max(tok_s, 1e-6) / 3600.0
                 avg_loss = float((rolling_loss / max(1, rolling_count)).item())
@@ -1115,62 +966,34 @@ def main() -> None:
                 rolling_mtp_loss = torch.zeros((), device=device, dtype=torch.float32)
                 rolling_count = 0
                 logged_tokens = 0
+                logged_flops = 0.0
 
             if args.save_every > 0 and step > 0 and step % args.save_every == 0:
-                path = save_checkpoint(
-                    out_dir,
-                    model,
-                    optimizer,
-                    scaler,
-                    step,
-                    cfg,
-                    args.keep_last,
-                    tokens_seen,
-                    current_seq_len,
-                    current_depth,
-                    args.tokenizer,
-                )
-                print(f"已保存 checkpoint：{path}", flush=True)
-                last_saved_step = step
+                save("periodic")
             if tokens_seen >= stop_tokens:
                 print(f"达到目标 token 数，停止训练：tokens_seen={tokens_seen:,}, stop_tokens={stop_tokens:,}", flush=True)
                 break
-    except KeyboardInterrupt as exc:
-        print("收到中断信号，准备保存 checkpoint 后退出", flush=True)
-        maybe_save_on_exception(exc)
-        return
+        save("final")
     except BaseException as exc:
-        maybe_save_on_exception(exc)
+        if updating:
+            print("更新未完成，保留上次完整 checkpoint", flush=True)
+        else:
+            save(f"exception:{type(exc).__name__}")
         raise
     finally:
-        close_prefetcher()
-        if hasattr(dataset, "close"):
-            dataset.close()
-        if hasattr(val_dataset, "close"):
-            val_dataset.close()
+        try:
+            writer.close()
+        finally:
+            close_prefetcher()
+            if hasattr(dataset, "close"):
+                dataset.close()
+            if hasattr(val_dataset, "close"):
+                val_dataset.close()
 
     if final_step < start_step:
-        print("没有执行新的 optimizer step，未保存新 checkpoint", flush=True)
-        return
-
-    if last_saved_step != final_step:
-        final_path = save_checkpoint(
-            out_dir,
-            model,
-            optimizer,
-            scaler,
-            final_step,
-            cfg,
-            args.keep_last,
-            tokens_seen,
-            current_seq_len,
-            current_depth,
-            args.tokenizer,
-            reason="final",
-        )
-    else:
-        final_path = out_dir / "checkpoints" / f"step_{final_step:07d}"
-    print(f"训练流程结束，最终 checkpoint：{final_path}", flush=True)
+        raise RuntimeError("没有成功的 optimizer step")
+    if args.stage and tokens_seen < stop_tokens:
+        raise RuntimeError("阶段尚未完成，请增加 --total_steps 并续训")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,9 @@ from pathlib import Path
 import torch
 
 from rdt_slm.config import RDTConfig
-from rdt_slm.model import HAS_TRANSFORMER_ENGINE, RDTLanguageModel, count_parameters, transformer_engine_fp8_context
+from rdt_slm.env_check import attention_sanity_check
+from rdt_slm.tokenizer_utils import TokenizerAdapter
+from rdt_slm.model import te_fp8_available, RDTLanguageModel, count_parameters, transformer_engine_fp8_context
 
 
 def enable_tf32() -> None:
@@ -85,24 +87,35 @@ def try_run(
         labels = x[:, 1 : seq_len + 1].contiguous()
         mtp_labels = x[:, mtp_offset : mtp_offset + seq_len].contiguous() if mtp_weight > 0.0 else None
         optimizer.zero_grad(set_to_none=True)
-        autocast_ctx = torch.autocast(device_type="cuda", dtype=dtype) if dtype != torch.float32 else nullcontext()
-        with autocast_ctx, transformer_engine_fp8_context(model.cfg.use_fp8_linears):
-            loss = model(
-                input_ids,
-                labels,
-                recurrence_steps=recurrence_steps,
-                return_logits=False,
-                mtp_labels=mtp_labels,
-                mtp_weight=mtp_weight,
-                logit_chunk_size=logit_chunk_size,
-            )["loss"]
-        loss.backward()
+        # Initialize Adam moments before measuring the steady-state activation peak.
+        # The second microbatch overlaps existing gradients with saved activations.
+        def backward():
+            autocast_ctx = torch.autocast(device_type="cuda", dtype=dtype) if dtype != torch.float32 else nullcontext()
+            with autocast_ctx, transformer_engine_fp8_context(model.cfg.use_fp8_linears):
+                loss = model(
+                    input_ids,
+                    labels,
+                    recurrence_steps=recurrence_steps,
+                    return_logits=False,
+                    mtp_labels=mtp_labels,
+                    mtp_weight=mtp_weight,
+                    logit_chunk_size=logit_chunk_size,
+                )["loss"]
+            loss.backward()
+
+        if not optimizer.state:
+            backward()
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        backward()
+        backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         torch.cuda.synchronize()
         peak_reserved = torch.cuda.max_memory_reserved(device)
-        total_memory = torch.cuda.get_device_properties(device).total_memory
-        ok = peak_reserved <= max(0, total_memory - reserve_bytes)
-        del x, input_ids, labels, mtp_labels, loss
+        free, _ = torch.cuda.mem_get_info(device)
+        ok = peak_reserved + reserve_bytes <= free + torch.cuda.memory_reserved(device)
+        del x, input_ids, labels, mtp_labels
         optimizer.zero_grad(set_to_none=True)
         torch.cuda.synchronize()
         return ok, int(peak_reserved)
@@ -173,6 +186,7 @@ def find_batch(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--tokenizer", default="tokenizer.json")
     parser.add_argument("--out", default="config.txt")
     parser.add_argument("--seq_lens", nargs="+", type=int, default=[512, 1024, 2048])
     parser.add_argument("--recurrence_steps", type=int, default=4)
@@ -193,14 +207,16 @@ def main() -> None:
         raise RuntimeError("CUDA is required for memory_test.py")
     if args.dtype == "bf16" and not torch.cuda.is_bf16_supported():
         raise RuntimeError("当前 CUDA 设备不支持 BF16；请改用 --dtype fp16")
-    if args.use_fp8_linears and not HAS_TRANSFORMER_ENGINE:
-        print("警告：未检测到 Transformer Engine，显存测试将关闭 FP8 Linear", flush=True)
+    if args.use_fp8_linears and not te_fp8_available():
+        print("警告：当前环境不支持 Transformer Engine FP8，显存测试将关闭 FP8 Linear", flush=True)
         args.use_fp8_linears = False
 
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
     enable_tf32()
     device = torch.device("cuda")
     cfg = RDTConfig(
+        vocab_size=TokenizerAdapter(args.tokenizer).vocab_size,
+        use_flash_attn=attention_sanity_check(dtype)["flash_attn2_ok"],
         max_seq_len=max(args.seq_lens),
         use_fp8_linears=args.use_fp8_linears,
         ffn_hidden_size=args.ffn_hidden_size,
@@ -261,7 +277,7 @@ def main() -> None:
             "gradient_memory_included": True,
             "optimizer_state_memory_included": True,
             "gradient_checkpointing": used_checkpointing,
-            "measurement": "full forward + backward + AdamW optimizer.step peak CUDA reserved memory",
+            "measurement": "two accumulated forward/backward passes + clip + AdamW with initialized state",
         }
         print(
             f"序列长度={seq_len} 最大batch={batch} 安全batch={safe_batch} 梯度累积={grad_accum} "
@@ -271,17 +287,19 @@ def main() -> None:
         )
 
     config = {
-        "format": "dense_rdt_120m_config_txt_v1",
+        "format": "dense_rdt_120m_config_txt_v2",
         "device": torch.cuda.get_device_name(0),
         "dtype": args.dtype,
         "params": params,
+        "fp8": cfg.use_fp8_linears,
+        "logit_chunk_size": args.logit_chunk_size,
         "recurrence_steps_tested": args.recurrence_steps,
         "target_tokens_per_step": args.target_tokens_per_step,
         "reserved_memory_gb": args.reserve_gb,
         "activation_memory_included": True,
         "gradient_memory_included": True,
         "optimizer_state_memory_included": True,
-        "measurement": "full forward + backward + AdamW optimizer.step peak CUDA reserved memory",
+        "measurement": "two accumulated forward/backward passes + clip + AdamW with initialized state",
         "batch_by_seq_len": results,
     }
     Path(args.out).write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
